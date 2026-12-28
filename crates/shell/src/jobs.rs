@@ -498,19 +498,34 @@ fn claude_app(f: Dated) -> Option<Plan> {
 fn codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".codex")))
 }
+/// Every session log, newest first. The folders are named after when a thread
+/// was created, not when it was last used: a resumed old thread can be the
+/// newest source of limits, and short threads without a reading can already
+/// have newer files. Do not stop at the first few dates or files.
+fn codex_sessions(root: &std::path::Path) -> Vec<(i64, PathBuf)> {
+    let mut files = vec![];
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|e| e == "jsonl") {
+                if let Some(at) = age(&path) {
+                    files.push((at, path));
+                }
+            }
+        }
+    }
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    files
+}
+
 fn codex(root: PathBuf, since: Option<i64>) -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.truncate(5);
+    let files = codex_sessions(&root);
     usage::newest_codex(&files, since, |f| {
         // The limits are repeated all the time, so the end of the file is enough.
         let mut f = std::fs::File::open(f).ok()?;
@@ -548,4 +563,55 @@ pub fn choose_icon(link: &Link, id: String) {
             link.send(Msg::ChosenIcon(id, p));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn codex_limits_are_found_in_resumed_threads_behind_newer_short_logs() {
+        let nonce = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("smooth-codex-limits-{}-{nonce}", std::process::id()));
+        let set_age = |path: &std::path::Path, ago: Duration| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(SystemTime::now() - ago)).unwrap();
+        };
+
+        let old = root.join("2026/12/19");
+        fs::create_dir_all(&old).unwrap();
+        let reading = old.join("rollout-resumed.jsonl");
+        fs::write(
+            &reading,
+            concat!(
+                r#"{"timestamp":"2026-12-28T10:17:06.110Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","#,
+                r#""primary":{"used_percent":100,"window_minutes":300,"resets_at":1798460153},"#,
+                r#""secondary":{"used_percent":31,"window_minutes":10080,"resets_at":1799024392}}}}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        set_age(&reading, Duration::from_secs(300));
+        fs::write(old.join("notes.txt"), "not a session log").unwrap();
+
+        // More than the old top-six-days / top-five-files window, all newer
+        // than the only file that carries a reading.
+        for (i, day) in [28, 27, 26, 25, 24, 23].into_iter().enumerate() {
+            let dir = root.join(format!("2026/12/{day}"));
+            fs::create_dir_all(&dir).unwrap();
+            for j in 0..2 {
+                let decoy = dir.join(format!("rollout-short-{j}.jsonl"));
+                fs::write(&decoy, "{\"payload\":{\"type\":\"token_count\",\"info\":{}}}\n").unwrap();
+                set_age(&decoy, Duration::from_secs((i * 2 + j) as u64));
+            }
+        }
+
+        let plan = codex(root.clone(), None).expect("the resumed thread still holds the latest plan reading");
+        assert_eq!(plan.id, "codex");
+        assert_eq!(plan.windows.iter().map(|w| w.used).collect::<Vec<_>>(), [100.0, 31.0]);
+        assert_eq!(plan.seen, 1_798_453_026);
+        fs::remove_dir_all(root).unwrap();
+    }
 }
