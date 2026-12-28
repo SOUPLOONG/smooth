@@ -25,6 +25,7 @@ pub struct Disk {
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    pub thermal: crate::thermal::Readings,
     pub mem_used: u64,
     pub mem_total: u64,
     pub disks: Vec<Disk>,
@@ -87,7 +88,7 @@ impl Sampler {
         } else {
             self.drives.clear();
         }
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+        Stats { thermal: Default::default(), cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.

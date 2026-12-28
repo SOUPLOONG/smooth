@@ -266,6 +266,11 @@ fn rows(l: &mut List, p: Page) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
             }
+            if cfg.bar.order.contains(&Island::Cpu) {
+                let zh = smooth_core::i18n::tag().starts_with("zh");
+                l.toggle(if zh {"CPU 温度"} else {"CPU temperature"}, if zh {"最高核心温度 · 任务栏隐藏时继续采温"} else {"Hottest core, including while the bar is hidden"}, cfg.bar.cpu_temperature, |c| c.bar.cpu_temperature ^= true);
+                l.toggle(if zh {"GPU 占用率和温度"} else {"GPU load and temperature"}, if zh {"NVIDIA 独显，仅接电且未开启节电模式时读取"} else {"NVIDIA on AC power, outside battery saver"}, cfg.bar.gpu_temperature, |c| c.bar.gpu_temperature ^= true);
+            }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
             }
@@ -469,7 +474,8 @@ fn rows(l: &mut List, p: Page) {
         Page::About => {
             l.section(smooth_core::APP);
             let u = &st.update;
-            let title = format!("{} {}", tr("Version"), Version::own());
+            let title = format!("{} {} · Thermal 4", tr("Version"), Version::own());
+            l.note(if smooth_core::i18n::tag().starts_with("zh") {"温度增强版。安装官方更新将替换此版本。"} else {"Thermal build. Installing an official update replaces this version."});
             let last = || u.looked.map_or(String::new(), |t| tr("looked at {}").replace("{}", &st.clock(minutes(t))));
             match (&u.stage, u.newer()) {
                 (Stage::Fetching(_) | Stage::Ready, _) => drop(l.row(&title, tr("Fetching the new version"), 0.0)),
@@ -479,7 +485,7 @@ fn rows(l: &mut List, p: Page) {
                 (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
                 (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
             }
-            l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+            
             l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
             l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
         }

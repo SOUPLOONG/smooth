@@ -76,7 +76,19 @@ pub fn draw(ui: &mut Ui, w: &What) {
             top(ui, a, true);
         }
         Island::Cpu => {
-            title(ui, &mut a, tr("Processor"), "");
+            let mut head = a.cut_top(24.0);
+            a.cut_top(6.0);
+            let t = st.stats.thermal;
+            for (enabled, label, value) in [(st.cfg.bar.gpu_temperature, "GPU", t.gpu), (st.cfg.bar.cpu_temperature, "CPU", t.hottest)] {
+                if !enabled { continue; }
+                let text = sensor_degrees(value);
+                let width = ui.p.measure(&text, 12.5, 600).ceil() + 2.0;
+                ui.right(&text, head.cut_right(width), 12.5, 600, temperature_color(&c, value));
+                head.cut_right(4.0);
+                ui.right(label, head.cut_right(30.0), 12.0, 500, c.dim);
+                head.cut_right(12.0);
+            }
+            ui.text(tr("Processor"), head, 15.0, 600, c.text);
             let mut r = a.cut_top(80.0);
             a.cut_top(12.0);
             ui.card(r);

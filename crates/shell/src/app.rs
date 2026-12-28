@@ -39,6 +39,7 @@ pub enum Tick {
     Minute,
     Second,
     Stats,
+    CpuReady,
     /// Something the pill shows has run out.
     Pill,
     Windows,
@@ -154,6 +155,8 @@ pub struct Run {
 pub struct App {
     pub gfx: Rc<Gfx>,
     pub st: State,
+    cpu_demand: Option<os::thermal::Demand>,
+    first_sample_until: Option<Instant>,
     pub motion: Motion,
     pub run: Run,
     pub link: Link,
@@ -247,7 +250,15 @@ fn power_source_changed(before: Option<power::Battery>, after: Option<power::Bat
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let config_path = file("config.toml");
+        if !config_path.exists() && std::env::var_os("SMOOTH_HOME").is_none() {
+            if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+                let source = PathBuf::from(base).join("Smooth").join("config.toml");
+                if source.is_file() { let _ = std::fs::copy(source, &config_path); }
+            }
+        }
+        let mut cfg = Config::load(&config_path);
+        cfg.general.updates = false;
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -277,6 +288,8 @@ impl App {
         let mut a = App {
             gfx,
             st,
+            cpu_demand: None,
+            first_sample_until: None,
             motion: Motion::default(),
             run,
             link,
@@ -445,7 +458,41 @@ impl App {
         self.timers.iter().map(|t| t.1).chain(next).min()
     }
 
-    fn refresh(&mut self, dirty: u32) {
+    fn refresh(&mut self, mut dirty: u32) {
+        // Keep only the CPU sensor warm during auto-hide. GPU, process and disk
+        // sampling still follow visibility. No background UI timer is needed.
+        let enabled = self.st.cfg.bar.cpu_temperature && self.st.cfg.bar.order.contains(&Island::Cpu);
+        if enabled && self.cpu_demand.is_none() {
+            self.cpu_demand = os::thermal::Demand::open();
+            self.first_sample_until = Some(Instant::now() + Duration::from_secs(6));
+            dirty |= topic::STATS;
+        } else if !enabled && self.cpu_demand.take().is_some() {
+            self.first_sample_until = None;
+            self.cancel(Tick::CpuReady);
+            dirty |= topic::STATS;
+        }
+        if dirty & topic::STATS != 0 {
+            let latest = if enabled { os::thermal::cpu_temp() } else { None };
+            self.st.stats.thermal.hottest = latest;
+            if latest.is_some() || !enabled {
+                self.first_sample_until = None;
+                self.cancel(Tick::CpuReady);
+            } else if self.first_sample_until.is_some_and(|end| Instant::now() < end)
+                && self.screens.iter().any(|s| s.side == Side::Here)
+            {
+                // Only at initial application / sensor start; never poll hidden.
+                self.after(Tick::CpuReady, 200);
+            }
+            if matches!(self.hover, Some((_, Slot::Bar(Island::Cpu), _))) {
+                if let Some(Panel { what: What::Tip(text), .. }) = &mut self.shown.tip {
+                    let current = crate::views::bar::thermal_detail(&self.st, true);
+                    if *text != current {
+                        *text = current;
+                        dirty |= topic::VIEW;
+                    }
+                }
+            }
+        }
         let mut failed = false;
         for s in &mut self.screens {
             failed |= s.refresh(&self.st, self.motion, &self.shown, dirty).is_err();
@@ -558,6 +605,7 @@ impl App {
                 }
                 self.dirty |= topic::TIMER | if self.shown.panel.as_ref().is_some_and(|p| p.what == What::Home) { topic::MEDIA } else { 0 };
             }
+            Tick::CpuReady => self.dirty |= topic::STATS,
             Tick::Stats => {
                 let widget = match self.shown.panel.as_ref().map(|p| &p.what) {
                     Some(What::Widget(i)) => Some(*i),
@@ -565,7 +613,9 @@ impl App {
                 };
                 let bar = self.visible && !self.game && self.screens.iter().any(|s| s.side == Side::Here);
                 let disk_bar = bar && self.st.cfg.bar.order.contains(&Island::Disk);
+                let cpu_visible = widget == Some(Island::Cpu) || bar && self.st.cfg.bar.order.contains(&Island::Cpu);
                 let ask = StatsAsk {
+                    gpu_temp: cpu_visible && self.st.cfg.bar.gpu_temperature,
                     disks: widget == Some(Island::Disk) || disk_bar,
                     disk_activity: widget == Some(Island::Disk) || disk_bar && self.st.cfg.bar.disk == DiskShows::Activity,
                     top: match widget {
@@ -1054,11 +1104,17 @@ impl App {
                 st.icons.borrow_mut().remove(&id);
                 let start = st.cfg.bar.start_pins.clone().filter(|v| v.contains(&id));
                 let bar = Some(st.pins().to_vec()).filter(|v| v.contains(&id));
-                if start.is_some() || bar.is_some() {
+                let mut layout = st.cfg.bar.start_layout.clone().filter(|l| l.flat_apps().contains(&id));
+                if start.is_some() || bar.is_some() || layout.is_some() {
                     let without = |v: Vec<String>| v.into_iter().filter(|p| *p != id).collect::<Vec<_>>();
                     let (start, bar) = (start.map(without), bar.map(without));
+                    if let Some(l) = &mut layout {
+                        l.remove_pin(&id);
+                    }
+                    let flat = layout.as_ref().map(|l| l.flat_apps()).or(start);
                     self.set(|c| {
-                        c.bar.start_pins = start.or(c.bar.start_pins.take());
+                        c.bar.start_layout = layout;
+                        c.bar.start_pins = flat;
                         c.bar.pins = bar.or(c.bar.pins.take());
                     });
                 }
@@ -1384,8 +1440,26 @@ impl App {
         let apps: Vec<(&str, &str)> = st.apps.iter().map(|a| (a.id.as_str(), a.target.as_str())).collect();
         let mend = |v: &[String]| smooth_core::tasks::mend(v, &st.shortcuts, &apps);
         let (bar, start) = (st.cfg.bar.pins.as_deref().map(mend), st.cfg.bar.start_pins.as_deref().map(mend));
+        // A folder keeps its place and name while its apps follow shortcut repairs too.
+        let layout = st.cfg.bar.start_layout.as_ref().map(|l| {
+            let one = |id: &str| smooth_core::tasks::mend(std::slice::from_ref(&id.to_string()), &st.shortcuts, &apps).into_iter().next().unwrap_or_else(|| id.to_string());
+            let mut out = l.clone();
+            out.items = l.items.iter().map(|item| match item.strip_prefix("app:") {
+                Some(id) => format!("app:{}", one(id)),
+                None => item.clone(),
+            }).collect();
+            for folder in &mut out.folders {
+                folder.apps = folder.apps.iter().map(|id| one(id)).collect();
+            }
+            out.normalized()
+        });
+        let start = layout.as_ref().map(|l| l.flat_apps()).or(start);
         st.taskbar_pins = mend(&st.taskbar_pins);
-        self.set(|c| (c.bar.pins, c.bar.start_pins) = (bar, start));
+        self.set(|c| {
+            c.bar.pins = bar;
+            c.bar.start_pins = start;
+            c.bar.start_layout = layout;
+        });
     }
 
     /// Read the list of windows and match them with apps.
@@ -1527,6 +1601,11 @@ impl App {
                 news: pointed || shot || self.news(full),
             });
             if s.side != side {
+                if side == Side::Here && self.st.cfg.bar.order.contains(&Island::Cpu) {
+                    // Invalidate the cached CPU surface in the very first visible frame.
+                    self.dirty |= topic::STATS;
+                    self.after(Tick::Stats, 0);
+                }
                 let from = self.along(&self.screens[n]);
                 self.screens[n].step_aside(&self.st, self.motion, side, from);
                 self.dirty |= topic::CLOCK;
@@ -1696,6 +1775,8 @@ impl App {
         let _ = self.to.audio.send(audio::Cmd::Watch(watch));
         match w {
             What::Start => {
+                self.st.start = StartUi::default();
+                self.st.drafts.insert(Field::FolderName, TextBox::default());
                 self.st.drafts.insert(Field::Search, TextBox::default());
                 (self.st.results, self.st.selected) = (vec![], 0);
                 self.set_field(Some(Field::Search));
@@ -2173,10 +2254,11 @@ impl App {
         if was.bar.pins != now.bar.pins || was.bar.hidden_apps != now.bar.hidden_apps {
             self.windows();
         }
-        if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
+        if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins || was.bar.start_layout != now.bar.start_layout {
             crate::search::pins_changed(&mut self.st);
         }
-        if (was.bar.order != now.bar.order || was.bar.disk != now.bar.disk) && now.bar.order.contains(&Island::Disk) {
+        if was.bar.order != now.bar.order || was.bar.cpu_temperature != now.bar.cpu_temperature || was.bar.gpu_temperature != now.bar.gpu_temperature
+            || was.bar.disk != now.bar.disk && now.bar.order.contains(&Island::Disk) {
             self.later(Tick::Stats, 0);
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {

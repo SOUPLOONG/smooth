@@ -116,6 +116,8 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// Naming a Start folder while the new one is made or an old one is renamed.
+    FolderName,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -163,6 +165,16 @@ pub enum Act {
     Pin(String),
     Unpin(String),
     StartPin(String, bool),
+    /// Show the apps of one folder, or the main pinned grid with `None`.
+    StartFolder(Option<String>),
+    /// Begin naming a new folder (empty id) or renaming an existing one.
+    StartFolderEdit(String),
+    StartFolderSave,
+    StartFolderCancel,
+    /// Remove a folder and put its apps back on the main grid.
+    StartUngroup(String),
+    /// Take an app out of the folder it is in and pin it on the main grid again.
+    StartUnfile(String),
     Uninstall(String),
     HideApp(String),
     ChooseIcon(String),
@@ -345,6 +357,42 @@ pub enum Pill {
     Idle,
 }
 
+/// The pinned tile being dragged. Identifiers stay stable while the pointer moves; the stored
+/// layout is only changed on drop, so leaving a drag halfway changes nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartItem {
+    App(String),
+    Folder(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartDrag {
+    pub item: StartItem,
+    /// Index among the main tiles or among the open folder's apps.
+    pub from: usize,
+    /// Candidate index after the drop.
+    pub to: usize,
+    /// Folder under the pointer while dragging an app over it.
+    pub over: Option<String>,
+    /// Another top-level app whose centre is covered: letting go makes a new folder of the two.
+    pub merge: Option<usize>,
+    /// Pointer and grip in the scrolled body's own coordinates, so the ghost follows exactly.
+    pub pointer: (f32, f32),
+    pub grip: (f32, f32),
+    /// Page position of the body's origin: page pointer minus this is content coordinates.
+    pub origin: (f32, f32),
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StartUi {
+    /// Folder whose contents are shown; `None` is the main pinned grid.
+    pub folder: Option<String>,
+    /// `Some("")` while naming a new folder, `Some(id)` while renaming an old one.
+    pub editing: Option<String>,
+    pub drag: Option<StartDrag>,
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -429,6 +477,8 @@ pub struct State {
     pub screen_day: i64,
     pub wifi_ask: Option<String>,
     pub switch: Vec<isize>,
+    /// Start's folders and any drag in progress. Reset whenever Start is opened anew.
+    pub start: StartUi,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
@@ -510,6 +560,7 @@ impl State {
             screen_day: 0,
             wifi_ask: None,
             switch: vec![],
+            start: StartUi::default(),
             monitor: 0,
             main: 0,
             claude_ready: false,

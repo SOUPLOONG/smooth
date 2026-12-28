@@ -31,16 +31,34 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+fn points_here(command:&str, current:&Path)->bool {
+    let raw=command.trim();
+    let raw=raw.strip_prefix('"').and_then(|v|v.strip_suffix('"')).unwrap_or(raw);
+    !raw.is_empty() && raw.eq_ignore_ascii_case(&current.to_string_lossy())
+}
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    #[test]
+    fn startup_matches_current_binary_only(){
+        let path=Path::new(r"E:\工作 目录\SmoothThermal.exe");
+        assert!(points_here(r#""E:\工作 目录\SmoothThermal.exe""#,path));
+        assert!(!points_here(r#""E:\1-下载内容\smooth.exe""#,path));
+        assert!(!points_here("",path));
+    }
+}
 pub fn autostart() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some()
+    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|command| points_here(&command,&exe()))
 }
 pub fn set_autostart(on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
         util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
     } else {
-        util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|command| points_here(&command,&exe())) {
+            util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+        }
         Ok(())
     }
 }

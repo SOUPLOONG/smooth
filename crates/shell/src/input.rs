@@ -41,6 +41,8 @@ pub enum Grab {
     Island(Island),
     /// A window hanging on the pointer by its picture.
     Window,
+    /// A pinned app or folder being moved in Start. Its place is only changed on drop.
+    Start,
 }
 
 /// Pointer travel that turns a click into a drag.
@@ -110,6 +112,16 @@ impl App {
         }
         self.at_the_edge(n);
         let (x, y) = self.screens[n].desktop_point(sx, sy);
+        // Start's tiles are lifted before the general press handler below.
+        if let Grab::Press { slot, place, x: px, y: py, drag: Some(key), button: Button::Left, take: None, .. } = &self.grab {
+            if key.starts_with("start:") && (x - px).hypot(y - py) > APP_DRAG && self.panel() == Some(&What::Start) {
+                let (key, slot, place) = (key.clone(), *slot, *place);
+                if self.start_pick(n, slot, place, &key, x, y) {
+                    self.grab = Grab::Start;
+                    return;
+                }
+            }
+        }
         match &self.grab {
             Grab::None => {
                 self.point(n, Some((x, y)));
@@ -176,8 +188,75 @@ impl App {
                 let i = *i;
                 self.drag_island(n, i, x);
             }
+            Grab::Start => self.start_drag_to(x, y),
             Grab::Window => {}
         }
+    }
+
+    /// Lift a pinned tile. The saved layout stays as it is until the drop, so Esc can change its mind.
+    fn start_pick(&mut self, n: usize, slot: Slot, place: Place, key: &str, x: f32, y: f32) -> bool {
+        let Some(rest) = key.strip_prefix("start:") else { return false };
+        let (inside, index) = if let Some(i) = rest.strip_prefix("top:") { (false, i) } else if let Some(i) = rest.strip_prefix("folder:") { (true, i) } else { return false };
+        let Ok(from) = index.parse::<usize>() else { return false };
+        let Some((spot, screen_r)) = self.screens[n].spot(slot, place) else { return false };
+        let r = spot.r;
+        let page_r = screen_r;
+        let layout = crate::views::start::layout(&self.st);
+        let (item, label) = if inside {
+            let Some(folder) = self.st.start.folder.as_deref().and_then(|id| layout.folder(id)) else { return false };
+            let Some(id) = folder.apps.get(from) else { return false };
+            (StartItem::App(id.clone()), self.st.app_name(id))
+        } else {
+            match layout.items.get(from).and_then(|i| i.strip_prefix("app:")) {
+                Some(id) => (StartItem::App(id.to_string()), self.st.app_name(id)),
+                None => {
+                    let Some(folder) = layout.items.get(from).and_then(|i| i.strip_prefix("folder:")).and_then(|id| layout.folder(id)) else { return false };
+                    (StartItem::Folder(folder.id.clone()), folder.name.clone())
+                }
+            }
+        };
+        let origin = (page_r.x - r.x, page_r.y - r.y);
+        let pointer = (x - origin.0, y - origin.1);
+        self.hide_tip();
+        self.feel(n, slot, place, None);
+        self.st.start.drag = Some(StartDrag { item, from, to: from, over: None, merge: None, pointer, grip: (pointer.0 - r.x, pointer.1 - r.y), origin, label });
+        self.dirty |= topic::VIEW;
+        true
+    }
+
+    fn start_drag_to(&mut self, x: f32, y: f32) {
+        let Some(mut drag) = self.st.start.drag.take() else { return };
+        drag.pointer = (x - drag.origin.0, y - drag.origin.1);
+        let centre = crate::views::start::ghost_center(&drag);
+        (drag.to, drag.over, drag.merge) = crate::views::start::drop_zone(&self.st, &drag, centre);
+        self.st.start.drag = Some(drag);
+        self.dirty |= topic::VIEW;
+    }
+
+    /// Put the dragged tile where it was let go, or onto the folder it was over.
+    pub fn drop_start(&mut self) {
+        let Some(drag) = self.st.start.drag.take() else { return };
+        let mut layout = crate::views::start::layout(&self.st);
+        let changed = if let Some(id) = self.st.start.folder.as_deref() {
+            matches!(drag.item, StartItem::App(_)) && layout.reorder_folder(id, drag.from, drag.to)
+        } else if let Some(target) = drag.merge {
+            let onto = layout.items.get(target).and_then(|s| s.strip_prefix("app:")).map(str::to_string);
+            match (&drag.item, onto) {
+                (StartItem::App(dragged), Some(onto)) => layout.merge_apps(dragged, &onto, smooth_core::i18n::tr("New folder")).is_some(),
+                _ => false,
+            }
+        } else if let Some(target) = drag.over.as_deref() {
+            match &drag.item {
+                StartItem::App(app) => layout.move_app_to_folder(app, target),
+                StartItem::Folder(_) => false,
+            }
+        } else {
+            layout.move_item(drag.from, drag.to)
+        };
+        if changed {
+            self.save_start_layout(layout);
+        }
+        self.dirty |= topic::VIEW;
     }
 
     /// The window on the pointer follows it, and where it would go is marked.
@@ -364,6 +443,13 @@ impl App {
             return;
         };
         let place = place.unwrap();
+        // Clicking anything else leaves the folder-name box without losing the click.
+        if self.panel() == Some(&What::Start)
+            && self.st.start.editing.is_some()
+            && !matches!(&spot.act, Act::Field(Field::FolderName) | Act::Submit(Field::FolderName) | Act::StartFolderSave | Act::StartFolderCancel | Act::StartFolderEdit(_))
+        {
+            self.start_return_to_search();
+        }
         // A tray right-click hands focus over on release, after the click is confirmed.
         if button != Button::Right || !matches!(spot.alt, Act::TrayMenu(_)) {
             self.resume_tray_input(h);
@@ -423,7 +509,7 @@ impl App {
 
     fn release(&mut self, h: isize, button: Button, sx: i32, sy: i32) {
         let Some(n) = self.index(h) else { return };
-        if matches!(self.grab, Grab::Window) {
+        if matches!(self.grab, Grab::Window | Grab::Start) {
             self.moved(h, sx, sy);
         }
         let (x, y) = self.screens[n].desktop_point(sx, sy);
@@ -480,6 +566,7 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
+            Grab::Start => self.drop_start(),
             _ => {}
         }
         // What was pressed may have taken the bar off this screen.
@@ -509,6 +596,10 @@ impl App {
             }
             Grab::Window => {
                 self.shown.cargo = None;
+                self.dirty |= topic::VIEW;
+            }
+            Grab::Start => {
+                self.st.start.drag = None;
                 self.dirty |= topic::VIEW;
             }
             Grab::Text(..) => {}
@@ -669,9 +760,16 @@ impl App {
         if self.st.field == f {
             return;
         }
+        let leaving_folder_name = self.st.field == Some(Field::FolderName);
         self.cancel_ime();
         self.commit_field();
         self.st.field = f;
+        if leaving_folder_name && f != Some(Field::FolderName) {
+            self.st.start.editing = None;
+            self.st.start.drag = None;
+            self.st.drafts.insert(Field::FolderName, TextBox::default());
+            self.dirty |= topic::VIEW;
+        }
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         }
@@ -799,6 +897,22 @@ impl App {
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
+            VK_ESCAPE if self.st.start.drag.is_some() => {
+                self.grab = Grab::None;
+                win::capture(None);
+                self.st.start.drag = None;
+                self.dirty |= topic::VIEW;
+                return;
+            }
+            VK_ESCAPE if self.panel() == Some(&What::Start) && self.st.start.editing.is_some() => {
+                self.start_return_to_search();
+                self.dirty |= topic::VIEW;
+                return;
+            }
+            VK_ESCAPE if self.panel() == Some(&What::Start) && self.st.start.folder.is_some() && self.st.draft(Field::Search).trim().is_empty() => {
+                self.act(Act::StartFolder(None), self.keyboard());
+                return;
+            }
             VK_ESCAPE => {
                 match self.st.field {
                     Some(f) if !self.st.draft(f).is_empty() && matches!(f, Field::Search | Field::Filter | Field::Clips) => {

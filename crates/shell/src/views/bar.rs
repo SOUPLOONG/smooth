@@ -79,10 +79,55 @@ pub fn draw(ui: &mut Ui, i: Island) {
         s.tip = match i {
             Island::Ai if st.cfg.ai.detail == Detail::Rings => Some(s.detail.clone()),
             Island::ShowDesktop => Some(s.label.clone()),
+            Island::Cpu if st.cfg.bar.cpu_temperature || st.cfg.bar.gpu_temperature => Some(thermal_detail(st, true)),
             _ => None,
         };
     }
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
+}
+
+pub(super) fn sensor_degrees(v: Option<u8>) -> String {
+    v.map_or_else(|| "—°C".into(), |n| format!("{n}°C"))
+}
+
+pub fn thermal_detail(st: &State, hint: bool) -> String {
+    let t = st.stats.thermal;
+    let zh = smooth_core::i18n::tag().starts_with("zh");
+    let mut parts = Vec::new();
+    if st.cfg.bar.cpu_temperature {
+        let label = if hint && zh {"最高核心温度"} else if hint {"Hottest core"} else {"CPU"};
+        parts.push(if hint && t.hottest.is_none() {
+            if zh {"等待 CPU 温度采样".to_string()} else {"Waiting for CPU sensor".to_string()}
+        } else {format!("{label} {}", sensor_degrees(t.hottest))});
+    }
+    if st.cfg.bar.gpu_temperature {
+        if hint && t.gpu.is_none() {
+            parts.push(if zh {"GPU 暂无读数，请检查电源或驱动".to_string()} else {"GPU unavailable, check power or driver".to_string()});
+        } else {
+            parts.push(format!("GPU {}",sensor_degrees(t.gpu)));
+        }
+    }
+    parts.join("  ·  ")
+}
+
+/// Display bands only. Use saturated ink on pale glass and bright text on dark glass.
+pub(super) fn temperature_color(c: &Palette, v: Option<u8>) -> Color {
+    use smooth_core::color::rgb;
+    let (dark, light) = match v {
+        None => return c.dim,
+        Some(0..=49) => (0x70caff, 0x005b9c),
+        Some(50..=64) => (0x63e6a2, 0x00683e),
+        Some(65..=79) => (0xffde62, 0x795b00),
+        Some(80..=89) => (0xffa45b, 0xa33e00),
+        Some(90..) => (0xff7b86, 0xb21436),
+    };
+    rgb(if c.dark { dark } else { light })
+}
+
+fn heat(f: &mut Flow, v: Option<u8>) {
+    let color = temperature_color(&f.c, v);
+    f.gap(5.0);
+    f.sized(&sensor_degrees(v), "100°C", 12.5, 600, color);
 }
 
 /// What an island says, in words.
@@ -90,7 +135,7 @@ fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
-        Island::Cpu => percent(s.cpu),
+        Island::Cpu => format!("{} {}", percent(s.cpu), thermal_detail(st, false)),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {}", d.letter, tr("{} free").replace("{}", &bytes(d.free))),
             DiskShows::Activity => format!("{}: {}", d.letter, tr("{} active").replace("{}", &percent(d.busy))),
@@ -334,17 +379,36 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
         }
         Island::Cpu => {
             let v = st.stats.cpu;
-            f.icon(g::CPU, 15.0, c.dim);
-            f.gap(7.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(8.0);
-            f.add(52.0, |ui, r| {
-                let mut h: Vec<f32> = st.cpu.iter().copied().collect();
-                while h.len() < 30 {
-                    h.insert(0, 0.0);
+            let t = st.stats.thermal;
+            if st.cfg.bar.cpu_temperature || st.cfg.bar.gpu_temperature {
+                f.gap(3.0);
+                f.text("CPU", 11.5, 600, c.dim);
+                f.gap(6.0);
+                f.sized(&percent(v), "100%", 12.5, 600, c.text);
+                if st.cfg.bar.cpu_temperature { heat(f, t.hottest); }
+                if st.cfg.bar.gpu_temperature {
+                    f.gap(7.0);
+                    f.text("│", 11.0, 400, c.track);
+                    f.gap(9.0);
+                    f.text("GPU", 11.5, 600, c.dim);
+                    f.gap(6.0);
+                    let load = t.load.map_or_else(|| "—%".into(), |n| format!("{n}%"));
+                    f.sized(&load, "100%", 12.5, 600, if t.load.is_some() {c.text} else {c.dim});
+                    heat(f, t.gpu);
                 }
-                ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
-            });
+            } else {
+                f.icon(g::CPU, 15.0, c.dim);
+                f.gap(7.0);
+                f.sized(&percent(v), "88%", 13.0, 600, c.text);
+                f.gap(8.0);
+                f.add(52.0, |ui, r| {
+                    let mut h: Vec<f32> = st.cpu.iter().copied().collect();
+                    while h.len() < 30 {
+                        h.insert(0, 0.0);
+                    }
+                    ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
+                });
+            }
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
@@ -771,6 +835,21 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn temperature_colors_cover_both_themes_and_cutoffs() {
+        use super::*;
+        for dark in [true, false] {
+            let p = Palette::new(dark, smooth_core::color::rgb(0x5691ee), 0.48);
+            let color = |v| temperature_color(&p, Some(v));
+            assert_eq!(temperature_color(&p, None), p.dim);
+            for (lo, hi) in [(1, 49), (50, 64), (65, 79), (80, 89), (90, 125)] {
+                assert_eq!(color(lo), color(hi));
+                assert!(color(lo).contrast(p.solid) >= 4.5);
+                if lo > 1 { assert_ne!(color(lo - 1), color(lo)); }
+            }
+        }
+    }
+
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {
         use super::*;

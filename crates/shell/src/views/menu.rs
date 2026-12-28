@@ -72,6 +72,11 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend(run.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
             v.push(None);
             v.extend(pins.into_iter().map(|(glyph, label, act)| i(glyph, label, act)));
+            let layout = crate::views::start::layout(st);
+            let inside = st.start.folder.as_deref().and_then(|fid| layout.folder(fid)).is_some_and(|f| f.apps.contains(id));
+            if inside {
+                v.push(i(g::FOLDER, tr("Move out of folder"), Act::StartUnfile(id.clone())));
+            }
             if !gone.is_empty() {
                 v.push(None);
                 v.extend(gone.into_iter().map(|(glyph, label, act)| bad(glyph, label, act)));
@@ -189,5 +194,29 @@ pub fn draw(ui: &mut Ui, m: &Menu) {
         }
         q.cut_left(12.0);
         ui.text(&i.label, q, 13.0, 400, col);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_core::start::StartLayout;
+
+    #[test]
+    fn move_out_is_offered_only_inside_a_folder_that_contains_the_app() {
+        let mut st = crate::render::demo(true, None, None);
+        let app = st.apps[0].id.clone();
+        let other = st.apps[1].id.clone();
+        let mut l = StartLayout::from_pins(&[app.clone(), other.clone()]);
+        let fid = l.add_folder("Work");
+        assert!(l.move_app_to_folder(&app, &fid));
+        st.cfg.bar.start_layout = Some(l);
+
+        let has_unfile = |st: &State, id: &str| items(st, 0, &Menu::StartApp(id.into())).iter().flatten().any(|i| matches!(i.act, Act::StartUnfile(_)));
+        assert!(!has_unfile(&st, &app), "the main grid does not offer Move out");
+
+        st.start.folder = Some(fid);
+        assert!(has_unfile(&st, &app), "an app inside the open folder can be moved out");
+        assert!(!has_unfile(&st, &other), "an unrelated app never gets Move out");
     }
 }

@@ -88,6 +88,50 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
     Some(vec![match name {
         "bar" => return Some(vec![]),
+        "thermal" => What::Island(Island::Cpu),
+        "thermal-mid" => {
+            st.stats.thermal = os::thermal::Readings { hottest: Some(73), gpu: Some(62), load: Some(34) };
+            What::Island(Island::Cpu)
+        }
+        "thermal-high" => {
+            st.stats.thermal = os::thermal::Readings { hottest: Some(92), gpu: Some(84), load: Some(98) };
+            st.stats.cpu = 0.89;
+            What::Island(Island::Cpu)
+        }
+        "thermal-ready" => {
+            // Probe the first-frame path without opening a demand handle or retrying.
+            let start = std::time::Instant::now();
+            let first = os::thermal::cpu_temp();
+            let micros = start.elapsed().as_micros();
+            let mut sampler = os::stats::Sampler::default();
+            sampler.sample(false, false);
+            let mut monitor = os::thermal::Monitor::default();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            st.stats = sampler.sample(false, false);
+            st.stats.thermal = monitor.sample(false,true);
+            st.stats.thermal.hottest = first;
+            eprintln!("first_cpu={first:?} read_us={micros} gpu={:?}", st.stats.thermal.gpu);
+            What::Island(Island::Cpu)
+        }
+        "thermal-live" => {
+            let mut sampler = os::stats::Sampler::default();
+            sampler.sample(false, false);
+            let mut monitor = os::thermal::Monitor::default();
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            st.stats = sampler.sample(false, false);
+            st.stats.thermal = monitor.sample(true,true);
+            for _ in 0..5 {
+                if st.stats.thermal.hottest.is_some() { break; }
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                st.stats.thermal = monitor.sample(true,true);
+            }
+            eprintln!("CPU {:.0}% {:?}", st.stats.cpu * 100., st.stats.thermal);
+            What::Island(Island::Cpu)
+        }
+        "thermal-off" => {
+            st.stats.thermal = Default::default();
+            What::Island(Island::Cpu)
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -99,6 +143,10 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
+        "start-folders" | "start-new-folder" | "start-rename-folder" | "start-folder-open" | "start-drag-folder" | "start-drag-reorder" | "start-drag-merge" => {
+            start_fixture(st, name);
+            What::Start
+        }
         "search" => {
             st.drafts.insert(Field::Search, TextBox::new("no"));
             st.field = Some(Field::Search);
@@ -486,7 +534,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
 }
 
 /// A made-up day, so that every view has something to show.
-fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
+pub(crate) fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let mut cfg = Config::default();
     cfg.general.name = "Ada".into();
     cfg.bar.order = vec![Island::Wallpaper, Island::Github, Island::Cpu, Island::Memory, Island::Status, Island::Pill, Island::Apps, Island::Ai, Island::Disk, Island::ShowDesktop];
@@ -613,7 +661,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.plans = vec![os::power::Plan { id: 1, name: "Balanced".into(), active: true }, os::power::Plan { id: 2, name: "High performance".into(), active: false }];
     const GB: u64 = 1 << 30;
     let disk = |letter, label: &str, free, total, busy| os::stats::Disk { letter, label: label.into(), free: free * GB, total: total * GB, busy };
-    st.stats = os::stats::Stats { cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
+    st.stats = os::stats::Stats { thermal: os::thermal::Readings { hottest: Some(61), gpu: Some(43), load: Some(8) }, cpu: 0.41, mem_used: 27 * GB, mem_total: 32 * GB, disks: vec![disk('C', "", 296, 953, 0.23), disk('D', "Games", 120, 1862, 0.04)], down: 1.4e6, up: 9.2e4 };
     st.cpu = (0..60).map(|i| 0.25 + 0.2 * (i as f32 * 0.35).sin().abs() + if i % 13 == 0 { 0.25 } else { 0.0 }).collect();
     st.traffic = (0..60).map(|i| (6e5 + 5e5 * (i as f32 * 0.3).sin(), 1e5 + 8e4 * (i as f32 * 0.5).cos())).collect();
     st.top = [("explorer", 0.12, 900), ("notepad", 0.06, 420), ("regedit", 0.02, 300), ("write", 0.01, 210), ("hh", 0.01, 120), ("splwow64", 0.0, 80)]
@@ -676,4 +724,81 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
+}
+
+/// Start with folders, an open folder, a name box, or a tile mid-drag, for looking at those states offline.
+fn start_fixture(st: &mut State, name: &str) {
+    use smooth_core::start::StartLayout;
+    let ids: Vec<String> = st.apps.iter().map(|a| a.id.clone()).collect();
+    let cn = matches!(smooth_core::i18n::language_code(), "zh-cn" | "zh-tw");
+    let mut l = StartLayout::from_pins(&ids);
+    let work = l.add_folder(if cn { "工作" } else { "Work" });
+    for i in [4, 1, 7] { l.move_app_to_folder(&ids[i], &work); }
+    let play = l.add_folder(if cn { "娱乐" } else { "Play" });
+    for i in [2, 3] { l.move_app_to_folder(&ids[i], &play); }
+    l = l.normalized();
+    st.cfg.bar.start_layout = Some(l.clone());
+    st.cfg.bar.start_pins = Some(l.flat_apps());
+    st.field = Some(Field::Search);
+    match name {
+        "start-new-folder" => {
+            st.start.editing = Some(String::new());
+            st.drafts.insert(Field::FolderName, TextBox::default());
+            st.field = Some(Field::FolderName);
+        }
+        "start-rename-folder" => {
+            st.start.editing = Some(work.clone());
+            let old = l.folder(&work).map(|f| f.name.as_str()).unwrap_or("Work");
+            st.drafts.insert(Field::FolderName, TextBox::new(old));
+            st.field = Some(Field::FolderName);
+        }
+        "start-folder-open" => st.start.folder = Some(work.clone()),
+        "start-drag-folder" => {
+            let at = crate::views::start::grid_rect(3);
+            st.start.drag = Some(StartDrag {
+                item: StartItem::App(ids[5].clone()),
+                from: 1,
+                to: 1,
+                over: Some(work.clone()),
+                merge: None,
+                pointer: (at.cx() + 24.0, at.cy() + 8.0),
+                grip: (35.0, 24.0),
+                origin: (0.0, 0.0),
+                label: st.app_name(&ids[5]),
+            });
+        }
+        "start-drag-reorder" => {
+            let at = crate::views::start::grid_rect(2);
+            st.start.drag = Some(StartDrag {
+                item: StartItem::Folder(play.clone()),
+                from: 4,
+                to: 2,
+                over: None,
+                merge: None,
+                pointer: (at.cx() + 18.0, at.cy() + 6.0),
+                grip: (40.0, 28.0),
+                origin: (0.0, 0.0),
+                label: l.folder(&play).map(|f| f.name.clone()).unwrap_or_else(|| "Play".into()),
+            });
+        }
+        "start-drag-merge" => {
+            // The first top-level app is lifted and its floating tile covers the centre of the
+            // next top-level app. The accent ring and folder badge mark the automatic grouping.
+            let at = crate::views::start::grid_rect(1);
+            let w = crate::views::start::grid_rect(0).w - 8.0;
+            let h = 86.0;
+            st.start.drag = Some(StartDrag {
+                item: StartItem::App(ids[0].clone()),
+                from: 0,
+                to: 0,
+                over: None,
+                merge: Some(1),
+                pointer: (at.cx() + 13.0 + 30.0 - w / 2.0, at.cy() + 4.0 + 24.0 - h / 2.0),
+                grip: (30.0, 24.0),
+                origin: (0.0, 0.0),
+                label: st.app_name(&ids[0]),
+            });
+        }
+        _ => {}
+    }
 }

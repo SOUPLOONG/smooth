@@ -1,6 +1,7 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
 use crate::feeds::Town;
+use crate::start::StartLayout;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -199,11 +200,15 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
+    pub cpu_temperature: bool,
+    pub gpu_temperature: bool,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
     pub icons: BTreeMap<String, String>,
     pub start_pins: Option<Vec<String>>,
+    /// The pinned grid: the order of its tiles and the user's folders. Missing until Start is arranged once.
+    pub start_layout: Option<StartLayout>,
     /// Persistent notification icon identities, in the order they were pinned.
     pub tray_pins: Vec<String>,
 }
@@ -351,10 +356,13 @@ impl Default for Bar {
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
+            cpu_temperature: true,
+            gpu_temperature: true,
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),
             start_pins: None,
+            start_layout: None,
             tray_pins: vec![],
         }
     }
@@ -447,6 +455,11 @@ impl Config {
         // A language this version does not have, from a newer one or a typo, follows the system.
         if crate::i18n::find(&self.general.language).is_none() {
             self.general.language = crate::i18n::AUTO.into();
+        }
+        if let Some(layout) = &self.bar.start_layout {
+            let layout = layout.normalized();
+            self.bar.start_pins = Some(layout.flat_apps());
+            self.bar.start_layout = Some(layout);
         }
         let mut seen = std::collections::HashSet::new();
         self.bar.order.retain(|i| seen.insert(*i));

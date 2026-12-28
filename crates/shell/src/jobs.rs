@@ -196,6 +196,7 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
 
 #[derive(Clone, Copy)]
 pub struct StatsAsk {
+    pub gpu_temp: bool,
     pub disks: bool,
     pub disk_activity: bool,
     pub top: Option<bool>,
@@ -207,11 +208,22 @@ pub fn stats(link: &Link) -> Sender<StatsAsk> {
     let link = link.clone();
     thread("stats", move || {
         let mut s = os::stats::Sampler::default();
-        while let Ok(mut ask) = rx.recv() {
-            while let Ok(next) = rx.try_recv() {
-                ask = next;
-            }
-            let now = s.sample(ask.disks, ask.disk_activity);
+        let mut monitor = os::thermal::Monitor::default();
+        loop {
+            // Release NVML while the bar is hidden. Wait without polling.
+            let mut ask = match rx.recv_timeout(Duration::from_secs(4)) {
+                Ok(ask) => ask,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    monitor = Default::default();
+                    let Ok(ask) = rx.recv() else {break};
+                    ask
+                }
+            };
+            while let Ok(next) = rx.try_recv() { ask = next; }
+            let mut now = s.sample(ask.disks, ask.disk_activity);
+            // CPU temperature is read from the shared page at paint time.
+            now.thermal = monitor.sample(false, ask.gpu_temp);
             let list = match ask.top {
                 Some(m) => Some(s.top(6, m)),
                 None => {

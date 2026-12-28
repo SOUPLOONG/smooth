@@ -80,12 +80,55 @@ impl App {
                 self.set(|c| c.bar.pins = Some(v));
             }
             Act::StartPin(id, on) => {
-                let mut v = crate::views::start::pinned(&self.st);
-                v.retain(|p| *p != id);
-                if on {
-                    v.push(id);
+                let mut layout = crate::views::start::layout(&self.st);
+                layout.pin(&id, on);
+                self.save_start_layout(layout);
+            }
+            Act::StartFolder(which) => {
+                if let Some(id) = &which {
+                    if crate::views::start::layout(&self.st).folder(id).is_none() {
+                        return;
+                    }
+                    self.st.start.folder = Some(id.clone());
+                } else {
+                    self.st.start.folder = None;
                 }
-                self.set(|c| c.bar.start_pins = Some(v));
+                self.start_return_to_search();
+                self.dirty |= topic::VIEW;
+            }
+            Act::StartFolderEdit(id) => {
+                let layout = crate::views::start::layout(&self.st);
+                let name = if id.is_empty() {
+                    String::new()
+                } else if let Some(f) = layout.folder(&id) {
+                    f.name.clone()
+                } else {
+                    return;
+                };
+                self.st.start.editing = Some(id);
+                self.st.drafts.insert(Field::FolderName, if name.is_empty() { TextBox::default() } else { TextBox::new(&name) });
+                self.set_field(Some(Field::FolderName));
+                self.dirty |= topic::EDIT | topic::VIEW;
+            }
+            Act::StartFolderSave => self.start_folder_save(),
+            Act::StartFolderCancel => {
+                self.start_return_to_search();
+                self.dirty |= topic::VIEW;
+            }
+            Act::StartUngroup(id) => {
+                let mut layout = crate::views::start::layout(&self.st);
+                if layout.ungroup(&id) {
+                    self.save_start_layout(layout);
+                }
+                self.start_return_to_search();
+                self.dirty |= topic::VIEW;
+            }
+            Act::StartUnfile(id) => {
+                let mut layout = crate::views::start::layout(&self.st);
+                if layout.unfile(&id) {
+                    self.save_start_layout(layout);
+                    self.dirty |= topic::VIEW;
+                }
             }
             Act::Uninstall(id) => {
                 self.expect();
@@ -608,7 +651,44 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::FolderName => self.start_folder_save(),
         }
+    }
+
+    /// Save Start's grid and keep the flat pin list in step with it.
+    pub fn save_start_layout(&mut self, layout: smooth_core::start::StartLayout) {
+        let layout = layout.normalized();
+        let flat = layout.flat_apps();
+        self.set(move |c| {
+            c.bar.start_pins = Some(flat);
+            c.bar.start_layout = Some(layout);
+        });
+    }
+
+    /// Leave the folder-name field and give the keyboard back to Start's search box.
+    pub fn start_return_to_search(&mut self) {
+        self.st.start.editing = None;
+        self.st.start.drag = None;
+        self.st.drafts.insert(Field::FolderName, TextBox::default());
+        self.set_field(Some(Field::Search));
+        self.dirty |= topic::EDIT;
+    }
+
+    pub fn start_folder_save(&mut self) {
+        let Some(editing) = self.st.start.editing.clone() else { return };
+        let typed = smooth_core::start::shorten_name(self.st.draft(Field::FolderName));
+        let mut layout = crate::views::start::layout(&self.st);
+        if editing.is_empty() {
+            let name = if typed.is_empty() { tr("New folder").to_string() } else { typed };
+            layout.add_folder(&name);
+            self.st.start.folder = None;
+            self.save_start_layout(layout);
+        } else if !typed.is_empty() && layout.rename_folder(&editing, &typed) {
+            self.save_start_layout(layout);
+        }
+        // An empty rename keeps the old name.
+        self.start_return_to_search();
+        self.dirty |= topic::VIEW | topic::EDIT;
     }
     /// Fields that hold a setting take effect when they are left.
     pub fn commit_field(&mut self) {
