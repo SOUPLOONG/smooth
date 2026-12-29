@@ -47,20 +47,60 @@ mod startup_tests {
         assert!(!points_here("",path));
     }
 }
-pub fn autostart() -> bool {
+/// Started by Task Scheduler at sign-in, before Explorer walks its Run list.
+const TASK: &str = "Smooth Thermal Autostart";
+
+fn run_enabled() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|command| points_here(&command,&exe()))
 }
-pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+
+fn quiet(mut c: Command) -> Command {
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW.0);
+    c
+}
+fn task_present() -> bool {
+    quiet(Command::new("schtasks.exe")).args(["/Query", "/TN", TASK]).status().is_ok_and(|s| s.success())
+}
+fn task_start(target: &Path) -> Done {
+    let command = format!("\"{}\"", target.display());
+    let status = quiet(Command::new("schtasks.exe"))
+        .args(["/Create", "/TN", TASK, "/TR", &command, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
+        .status()
+        .map_err(wrong)?;
+    if status.success() { Ok(()) } else { Err(wrong("Task Scheduler did not accept the sign-in task")) }
+}
+fn task_remove() {
+    if task_present() {
+        let _ = quiet(Command::new("schtasks.exe")).args(["/Delete", "/TN", TASK, "/F"]).status();
+    }
+}
+pub fn autostart() -> bool {
+    task_present() || run_enabled()
+}
+fn set_autostart_at(on: bool, target: &Path) -> Done {
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        if task_start(target).is_ok() {
+            // One owner for the sign-in entry. Leaving the old Run value would start a
+            // second copy later, and Windows may delay that copy by half a minute.
+            util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+            util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+            return Ok(());
+        }
+        // Older Windows builds without schtasks still keep the original way working.
+        util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", target.display()))
     } else {
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|command| points_here(&command,&exe())) {
+        task_remove();
+        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|command| points_here(&command, target)) {
+            util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
             util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         }
         Ok(())
     }
+}
+pub fn set_autostart(on: bool) -> Done {
+    set_autostart_at(on, &exe())
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -90,6 +130,7 @@ pub fn install() -> Done {
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("smooth.exe"));
+    let was_auto = autostart();
     if from != to {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
@@ -113,9 +154,7 @@ pub fn install() -> Done {
     }
     if from != to {
         // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
-        }
+        if was_auto { set_autostart_at(true, &to)?; }
         Command::new(&to).spawn().map_err(wrong)?;
     }
     Ok(())
