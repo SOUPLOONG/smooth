@@ -335,6 +335,7 @@ pub mod session {
     use windows::Win32::System::Power::*;
     use windows::Win32::System::Shutdown::*;
     use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
 
     pub fn lock() {
         unsafe {
@@ -358,9 +359,35 @@ pub mod session {
             r
         }
     }
+    /// Whether Windows is using Modern Standby (S0 low-power idle) instead of
+    /// the S1-S3 sleep states that `SetSuspendState` drives.
+    fn modern_standby() -> bool {
+        let mut caps = SYSTEM_POWER_CAPABILITIES::default();
+        unsafe { GetPwrCapabilities(&mut caps) };
+        caps.AoAc
+    }
+    /// On an S0-only PC, turning the display off is what asks Windows to enter
+    /// Modern Standby. `SetSuspendState` targets S1-S3 and silently does nothing.
+    fn display_off() {
+        let mut out = 0usize;
+        unsafe {
+            let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2), SMTO_ABORTIFHUNG, 1500, Some(&mut out));
+        }
+    }
     pub fn sleep() {
-        let _ = allow();
-        std::thread::spawn(|| unsafe { SetSuspendState(false, false, false) });
+        if modern_standby() {
+            std::thread::spawn(display_off);
+            return;
+        }
+        let allowed = allow().is_ok();
+        std::thread::spawn(move || {
+            let slept = allowed && unsafe { SetSuspendState(false, false, false) };
+            if !slept {
+                // Some systems still refuse the legacy call; dimming via the
+                // Modern Standby-compatible request is better than silence.
+                display_off();
+            }
+        });
     }
     pub fn restart() {
         let _ = allow();

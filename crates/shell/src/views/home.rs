@@ -102,6 +102,10 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(10.0);
         let mut list = a.cut_top(LIST);
         a.cut_top(10.0);
+        let notes_footer = on == Tab::Notes && !st.notes.is_empty();
+        if notes_footer {
+            list.h -= 34.0;
+        }
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
@@ -119,8 +123,13 @@ pub fn draw(ui: &mut Ui) {
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
             }
         } else {
-            let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
-            ui.out.body = Some((list, rows as f32 * row_height(on) + extra));
+            ui.out.body = Some((list, rows as f32 * row_height(on)));
+        }
+        if notes_footer {
+            // Outside the scrolling list: always reachable from the top, even
+            // when there are dozens of notifications.
+            let foot = rect(list.x, list.bottom() + 8.0, list.w, 28.0);
+            ui.button(foot, None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
     }
     if h.calendar {
@@ -346,7 +355,6 @@ pub fn body(ui: &mut Ui) {
                 let body = if n.body.is_empty() { n.app.clone() } else { n.body.replace('\n', " ") };
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
-            ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
         }
     }
 }

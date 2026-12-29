@@ -142,6 +142,19 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             st.tab = Tab::Notes;
             What::Home
         }
+        "notes-many" => {
+            st.tab = Tab::Notes;
+            let seed = st.notes.clone();
+            st.notes = (0..25)
+                .map(|i| {
+                    let mut n = seed[i as usize % seed.len()].clone();
+                    n.id = i as u32 + 1;
+                    n.at = st.now - i as i64 * 300;
+                    n
+                })
+                .collect();
+            What::Home
+        }
         "start" => What::Start,
         "start-folders" | "start-new-folder" | "start-rename-folder" | "start-folder-open" | "start-drag-folder" | "start-drag-reorder" | "start-drag-merge" => {
             start_fixture(st, name);
