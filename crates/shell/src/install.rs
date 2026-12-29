@@ -62,17 +62,37 @@ fn quiet(mut c: Command) -> Command {
 fn task_present() -> bool {
     quiet(Command::new("schtasks.exe")).args(["/Query", "/TN", TASK]).status().is_ok_and(|s| s.success())
 }
+fn powershell(script: &str) -> Command {
+    let mut c = Command::new("powershell.exe");
+    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
+    c
+}
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
 fn task_start(target: &Path) -> Done {
-    let command = format!("\"{}\"", target.display());
-    let status = quiet(Command::new("schtasks.exe"))
-        .args(["/Create", "/TN", TASK, "/TR", &command, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
+    // The Task Scheduler cmdlets register a per-user logon task without elevation.
+    // (schtasks.exe /Create asks for elevation for this trigger even for your own account.)
+    let exe = ps_quote(&target.to_string_lossy());
+    let task = ps_quote(TASK);
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         $u=[System.Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+         $a=New-ScheduledTaskAction -Execute {exe}; \
+         $t=New-ScheduledTaskTrigger -AtLogOn -User $u; \
+         $p=New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited; \
+         $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero); \
+         Register-ScheduledTask -TaskName {task} -Action $a -Trigger $t -Principal $p -Settings $s -Force | Out-Null"
+    );
+    let status = quiet(powershell(&script))
         .status()
         .map_err(wrong)?;
     if status.success() { Ok(()) } else { Err(wrong("Task Scheduler did not accept the sign-in task")) }
 }
 fn task_remove() {
     if task_present() {
-        let _ = quiet(Command::new("schtasks.exe")).args(["/Delete", "/TN", TASK, "/F"]).status();
+        let script = format!("Unregister-ScheduledTask -TaskName {} -Confirm:$false -ErrorAction SilentlyContinue", ps_quote(TASK));
+        let _ = quiet(powershell(&script)).status();
     }
 }
 pub fn autostart() -> bool {
@@ -87,7 +107,7 @@ fn set_autostart_at(on: bool, target: &Path) -> Done {
             util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
             return Ok(());
         }
-        // Older Windows builds without schtasks still keep the original way working.
+        // Older Windows builds without these cmdlets still keep the original way working.
         util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
         util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", target.display()))
     } else {
