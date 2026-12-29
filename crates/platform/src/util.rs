@@ -368,10 +368,33 @@ pub mod session {
     }
     /// On an S0-only PC, turning the display off is what asks Windows to enter
     /// Modern Standby. `SetSuspendState` targets S1-S3 and silently does nothing.
+    ///
+    /// Send `SC_MONITORPOWER` to one hidden window owned by this thread, never
+    /// to `HWND_BROADCAST`. A broadcast gives every top-level window its own
+    /// copy. The first copy enters Modern Standby, and after wake-up the
+    /// remaining copies turn the display off again one by one, producing a
+    /// burst of black screens on every wake attempt.
     fn display_off() {
-        let mut out = 0usize;
         unsafe {
-            let _ = SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2), SMTO_ABORTIFHUNG, 1500, Some(&mut out));
+            let Ok(window) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            ) else {
+                return;
+            };
+            let mut out = 0usize;
+            let _ = SendMessageTimeoutW(window, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), LPARAM(2), SMTO_ABORTIFHUNG, 1500, Some(&mut out));
+            let _ = DestroyWindow(window);
         }
     }
     pub fn sleep() {
