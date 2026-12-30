@@ -146,7 +146,12 @@ pub fn key(st: &State, w: &What) -> Key {
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Clips => ("clips".into(), format!("{:?}", st.sort)),
         // The results are chrome, not a list, and the panel changes size: a page change.
-        What::Start => (format!("start{}", st.draft(Field::Search).is_empty()), String::new()),
+        What::Start => {
+            // Opening a folder changes the content key, so the shell cross-fades the body in
+            // place of a hard redraw. The search field and footer stay the same chrome.
+            let content = if st.draft(Field::Search).trim().is_empty() { st.start.folder.clone().unwrap_or_default() } else { String::new() };
+            (format!("start{}", st.draft(Field::Search).is_empty()), content)
+        }
         What::Update => (format!("update{:?}", std::mem::discriminant(&st.update.stage)), String::new()),
         What::Settings(p) => ("settings".into(), format!("{p:?}")),
         w => (format!("{w:?}"), String::new()),

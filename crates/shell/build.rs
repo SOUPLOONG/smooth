@@ -5,7 +5,7 @@ fn main() {
     r.set_icon("res/smooth.ico")
         .set_manifest_file("res/smooth.manifest")
         .set("ProductName", "Smooth")
-        .set("FileDescription", "Smooth Thermal 5 (local build)")
+        .set("FileDescription", "Smooth Thermal 6 (local build)")
         .set("CompanyName", "Smooth contributors")
         .set("OriginalFilename", "smooth.exe")
         .set("InternalName", "smooth")

@@ -227,7 +227,7 @@ impl App {
     fn start_drag_to(&mut self, x: f32, y: f32) {
         let Some(mut drag) = self.st.start.drag.take() else { return };
         drag.pointer = (x - drag.origin.0, y - drag.origin.1);
-        let centre = crate::views::start::ghost_center(&drag);
+        let centre = crate::views::start::ghost_center(&drag, self.st.start.folder.is_some());
         (drag.to, drag.over, drag.merge) = crate::views::start::drop_zone(&self.st, &drag, centre);
         self.st.start.drag = Some(drag);
         self.dirty |= topic::VIEW;

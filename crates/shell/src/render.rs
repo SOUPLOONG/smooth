@@ -156,7 +156,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Home
         }
         "start" => What::Start,
-        "start-folders" | "start-new-folder" | "start-rename-folder" | "start-folder-open" | "start-drag-folder" | "start-drag-reorder" | "start-drag-merge" => {
+        "start-folders" | "start-new-folder" | "start-rename-folder" | "start-folder-open" | "start-drag-folder" | "start-drag-reorder" | "start-drag-merge" | "start-folder-empty" | "start-folder-many" | "start-folder-edit" | "start-folder-dragging" => {
             start_fixture(st, name);
             What::Start
         }
@@ -810,6 +810,59 @@ fn start_fixture(st: &mut State, name: &str) {
                 grip: (30.0, 24.0),
                 origin: (0.0, 0.0),
                 label: st.app_name(&ids[0]),
+            });
+        }
+        "start-folder-empty" => {
+            let empty = l.add_folder(if cn { "灵感" } else { "Ideas" });
+            st.cfg.bar.start_layout = Some(l.clone());
+            st.cfg.bar.start_pins = Some(l.flat_apps());
+            st.start.folder = Some(empty);
+        }
+        "start-folder-many" => {
+            // The demo ships with eight apps. Repeat them under private ids for this fixture,
+            // borrowing the original icons, so a realistic twenty-app folder can be inspected.
+            let mut extra = Vec::new();
+            for k in 0..17 {
+                let orig = ids[k % ids.len()].clone();
+                let base = st.apps.iter().find(|a| a.id == orig).cloned().unwrap_or_default();
+                let id = format!("fixture.folder.{}", k);
+                let mut app = base.clone();
+                app.id = id.clone();
+                app.name = format!("{} {}", base.name, k + 2);
+                st.cfg.bar.icons.insert(id.clone(), orig);
+                st.apps.push(app);
+                l.add_pin(&id);
+                extra.push(id);
+            }
+            for id in &extra {
+                l.move_app_to_folder(id, &work);
+            }
+            l = l.normalized();
+            st.cfg.bar.start_layout = Some(l.clone());
+            st.cfg.bar.start_pins = Some(l.flat_apps());
+            st.start.folder = Some(work.clone());
+        }
+        "start-folder-edit" => {
+            st.start.folder = Some(work.clone());
+            st.start.editing = Some(work.clone());
+            st.drafts.insert(Field::FolderName, TextBox::new(l.folder(&work).map(|f| f.name.as_str()).unwrap_or("Work")));
+            st.field = Some(Field::FolderName);
+        }
+        "start-folder-dragging" => {
+            st.start.folder = Some(work.clone());
+            let count = l.folder(&work).map(|f| f.apps.len()).unwrap_or(0);
+            let (origin, target) = ((0.0, 0.0), if count > 1 { count - 1 } else { 0 });
+            let q = crate::views::start::folder_cell(crate::views::start::folder_card(count), target).inset(4.0, 3.0);
+            st.start.drag = Some(StartDrag {
+                item: StartItem::App(ids[4].clone()),
+                from: 0,
+                to: target,
+                over: None,
+                merge: None,
+                pointer: (q.x + 30.0 + 10.0, q.y + 24.0 + 8.0),
+                grip: (30.0, 24.0),
+                origin,
+                label: st.app_name(&ids[4]),
             });
         }
         _ => {}

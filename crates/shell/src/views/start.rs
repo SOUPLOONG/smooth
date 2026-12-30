@@ -1,6 +1,7 @@
 //! Start and search are one panel: typing turns the first into the second.
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::color::{rgb, Color};
 use smooth_core::i18n::tr;
 use smooth_core::start::StartLayout;
 use smooth_core::{rect, Rect};
@@ -17,6 +18,15 @@ const ROW: f32 = 50.0;
 /// The card next to the results: its picture, names and button, and a line for everything else that can be done.
 const CARD: f32 = 198.0;
 const LINE: f32 = 34.0;
+/// The opened folder is a floating sheet over the dimmed pinned grid. These are the sheet's
+/// measurements in the body's content coordinates: header, rows of apps, bottom breathing room.
+const FOLDER_W: f32 = 584.0;
+const FOLDER_R: f32 = 30.0;
+const FOLDER_HEAD: f32 = 116.0;
+const FOLDER_FOOT: f32 = 18.0;
+/// The height around which the folder is centred. The usual Start body is this tall; smaller
+/// panels grow to fit the folder rather than shrinking the folder to fit them.
+const FOCUS_H: f32 = 468.0;
 
 /// The pinned apps from before folders existed, or else the taskbar's pins.
 fn legacy_pinned(st: &State) -> Vec<String> {
@@ -46,10 +56,33 @@ pub fn grid_rect(i: usize) -> Rect {
     rect((i % COLS) as f32 * w, HEADER + (i / COLS) as f32 * TILE, w, TILE)
 }
 
+fn folder_rows(count: usize) -> f32 {
+    // One through three rows still sit centred in the usual Start footprint. Larger folders
+    // keep every row: the panel grows a little and the body scrolls if the screen is short.
+    count.div_ceil(COLS).max(1) as f32
+}
+
+/// The floating sheet for a folder with `count` apps, in content coordinates.
+pub fn folder_card(count: usize) -> Rect {
+    let h = FOLDER_HEAD + folder_rows(count) * TILE + FOLDER_FOOT;
+    let y = ((FOCUS_H - h) / 2.0).max(10.0);
+    rect((BODY - FOLDER_W) / 2.0, y, FOLDER_W, h)
+}
+
+/// Cell `i` inside an already positioned folder sheet. Cells tile the grid without gaps.
+pub(crate) fn folder_cell(card: Rect, i: usize) -> Rect {
+    let w = card.w / COLS as f32;
+    rect(card.x + (i % COLS) as f32 * w, card.y + FOLDER_HEAD + (i / COLS) as f32 * TILE, w, TILE)
+}
+
+fn tile_width(open: bool) -> f32 {
+    if open { FOLDER_W / COLS as f32 - 8.0 } else { BODY / COLS as f32 - 8.0 }
+}
+
 /// The centre of the floating tile. Drop targets follow what the eye sees, not where the button
 /// happens to have been pressed inside the original tile.
-pub fn ghost_center(drag: &StartDrag) -> (f32, f32) {
-    let w = BODY / COLS as f32 - 8.0;
+pub fn ghost_center(drag: &StartDrag, open: bool) -> (f32, f32) {
+    let w = tile_width(open);
     let h = TILE - 6.0;
     (drag.pointer.0 - drag.grip.0 + w / 2.0, drag.pointer.1 - drag.grip.1 + h / 2.0)
 }
@@ -70,6 +103,15 @@ pub fn drop_zone(st: &State, drag: &StartDrag, p: (f32, f32)) -> (usize, Option<
         Some(folder) => folder.apps.len(),
         None => layout.items.len(),
     };
+    if st.start.folder.is_some() {
+        let card = folder_card(count);
+        for j in 0..count {
+            if folder_cell(card, j).contains(p.0, p.1) {
+                return (j, None, None);
+            }
+        }
+        return (drag.from, None, None);
+    }
     if p.1 < HEADER {
         return (drag.from, None, None);
     }
@@ -120,16 +162,17 @@ fn shown_count(st: &State) -> usize {
 
 /// The height of everything that scrolls under the search box.
 fn content_height(st: &State) -> f32 {
+    let open = st.start.folder.as_deref().is_some_and(|id| layout(st).folder(id).is_some());
+    if open {
+        return folder_card(shown_count(st)).bottom() + 24.0;
+    }
     let rows = shown_count(st).div_ceil(COLS).max(1) as f32;
     let mut list = HEADER + rows * TILE;
-    let open = st.start.folder.as_deref().is_some_and(|id| layout(st).folder(id).is_some());
-    if !open {
-        if recent(st) > 0 {
-            list += 34.0 + recent(st).div_ceil(2) as f32 * 48.0;
-        }
-        if !listed(st).is_empty() {
-            list += 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE;
-        }
+    if recent(st) > 0 {
+        list += 34.0 + recent(st).div_ceil(2) as f32 * 48.0;
+    }
+    if !listed(st).is_empty() {
+        list += 34.0 + listed(st).len().div_ceil(COLS) as f32 * TILE;
     }
     list
 }
@@ -141,19 +184,22 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
         let list = st.results.iter().take(ROWS).map(|h| CARD + h.more.len() as f32 * LINE).fold(list, f32::max);
         return (800.0f32.min(ctx.w - 24.0), PAD + 48.0 + 12.0 + list + 12.0 + 20.0 + PAD);
     }
-    // Pins (or one folder), recent files and the beginning of all apps: three rows at most on open.
-    let open = st.start.folder.as_deref().and_then(|id| layout(st).folder(id).map(|f| f.apps.len()));
-    let (tiles, extra) = match open {
-        Some(n) => (n, 0.0),
-        None => {
-            let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
-            let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
-            (shown_count(st), if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps)
-        }
-    };
+    // Pins, recent files and the beginning of all apps: three rows at most on open.
+    let open_count = st.start.folder.as_deref().and_then(|id| layout(st).folder(id).map(|f| f.apps.len()));
+    // The ordinary surface is always measured from the top-level grid. When a folder is
+    // open, its own sheet below decides whether the panel has to grow; the number of apps
+    // inside that folder must not inflate the recent/all-apps estimate of the parent.
+    let tiles = layout(st).items.len();
+    let recent = if st.cfg.search.recent { st.recent.len().min(6).div_ceil(2) as f32 } else { 0.0 };
+    let apps = if listed(st).is_empty() { 0.0 } else { 34.0 + 2.4 * TILE };
+    let extra = if recent > 0.0 { 34.0 + recent * 48.0 } else { 0.0 } + apps;
     let rows = tiles.div_ceil(COLS).clamp(1, 3) as f32;
     let list = HEADER + rows * TILE + extra;
-    (640.0, (PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD).min(ctx.h - 24.0))
+    let usual = PAD + 48.0 + 12.0 + list + 10.0 + 40.0 + PAD;
+    // An opened folder keeps at least the height of the ordinary Start surface, so opening it
+    // never makes the panel snap shut. Its sheet floats in the same glass rather than replacing it.
+    let with_sheet = open_count.map(|n| PAD + 48.0 + 12.0 + folder_card(n).bottom() + 24.0 + 10.0 + 40.0 + PAD);
+    (640.0, with_sheet.map_or(usual, |h| usual.max(h)).min(ctx.h - 24.0))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -200,24 +246,32 @@ fn app_icon(st: &State, id: &str) -> IconRef {
     IconRef::App(key.into())
 }
 
-fn tile(ui: &mut Ui, r: Rect, id: &str, drag: Option<String>, lifted: bool) {
+fn tile(ui: &mut Ui, r: Rect, id: &str, drag: Option<String>, lifted: bool, live: bool, glass: bool) {
     let name = ui.st.app_name(id);
     let q = r.inset(4.0, 3.0);
     // The tile is under the pointer; leave its old cell empty instead of painting a grey hole.
     if lifted {
         return;
     }
+    // On the folder sheet each app rests on its own small pane of glass. The main grid keeps
+    // its transparent icons, so a folder feels like a place you stepped into.
+    if glass {
+        ui.p.fill(q, 16.0, ui.c.card);
+        ui.p.stroke(q, 16.0, 1.0, if ui.c.dark { smooth_core::color::Color::WHITE.alpha(0.085) } else { smooth_core::color::Color::WHITE.alpha(0.72) });
+    }
     // Keep the resting tile transparent: just the icon and caption sit on the panel.
     // Pointer feedback and drag/drop outlines are drawn by the shell instead of a permanent box.
-    let s = ui.spot(q, &name, 16.0, Act::Launch(id.into()));
-    s.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
-    s.drag = drag;
+    if live {
+        let s = ui.spot(q, &name, 16.0, Act::Launch(id.into()));
+        s.alt = Act::Open(What::Menu(Menu::StartApp(id.into())));
+        s.drag = drag;
+    }
     let key = ui.st.cfg.bar.icons.get(id).map_or(id, |s| s.as_str());
     ui.picture(&IconRef::App(key.into()), rect(q.cx() - 20.0, q.y + 11.0, 40.0, 40.0));
     ui.center(&name, rect(q.x + 4.0, q.bottom() - 27.0, q.w - 8.0, 20.0), 12.0, 400, ui.c.text);
 }
 
-fn folder_tile(ui: &mut Ui, r: Rect, folder: &smooth_core::start::StartFolder, drag: Option<String>, lifted: bool) {
+fn folder_tile(ui: &mut Ui, r: Rect, folder: &smooth_core::start::StartFolder, drag: Option<String>, lifted: bool, live: bool) {
     let c = ui.c;
     let q = r.inset(4.0, 3.0);
     if lifted {
@@ -225,8 +279,10 @@ fn folder_tile(ui: &mut Ui, r: Rect, folder: &smooth_core::start::StartFolder, d
     }
     // The icon cluster itself marks a folder. Its tinted card only appears while it is
     // being targeted or carried (see the drag overlays and ghost below).
-    let s = ui.spot(q, &folder.name, 16.0, Act::StartFolder(Some(folder.id.clone())));
-    s.drag = drag;
+    if live {
+        let s = ui.spot(q, &folder.name, 16.0, Act::StartFolder(Some(folder.id.clone())));
+        s.drag = drag;
+    }
     // A folder is shown by what is inside: one or two large pictures, or up to four small ones.
     let apps: Vec<&String> = folder.apps.iter().take(4).collect();
     match apps.len() {
@@ -264,6 +320,127 @@ fn name_header(ui: &mut Ui, h: Rect) {
     ui.field(f, Field::FolderName, tr("Folder name"), Some(g::FOLDER), 13.5);
 }
 
+/// One floating glass sheet: a tinted theme gradient, a light falling from above and a soft
+/// shadow underneath. Layers are kept subtle so the pinned grid still reads behind the scrim.
+fn folder_sheet(ui: &mut Ui, card: Rect) {
+    let c = ui.c;
+    let (h, _, _) = c.accent.hsl();
+    let (top, bottom) = if c.dark {
+        (Color::from_hsl(h, 0.40, 0.25).alpha(0.975), Color::from_hsl(h, 0.46, 0.105).alpha(0.98))
+    } else {
+        (Color::from_hsl(h, 0.58, 0.975).alpha(0.985), Color::from_hsl(h, 0.45, 0.885).alpha(0.99))
+    };
+    let shade = if c.dark { 1.0 } else { 0.42 };
+    for (spread, drop, alpha) in [(20.0, 18.0, 0.022), (16.0, 15.0, 0.027), (12.0, 12.0, 0.033), (8.0, 9.0, 0.043), (4.0, 6.0, 0.058), (1.0, 3.0, 0.075)] {
+        let s = rect(card.x - spread, card.y + drop - spread, card.w + spread * 2.0, card.h + spread * 2.0);
+        ui.p.fill(s, FOLDER_R + spread, rgb(0x000000).alpha(alpha * shade));
+    }
+    ui.p.fill_gradient(card, FOLDER_R, &[(0.0, top), (1.0, bottom)], false);
+    ui.p.fill_gradient(
+        card,
+        FOLDER_R,
+        &[(0.0, Color::WHITE.alpha(if c.dark { 0.085 } else { 0.24 })), (0.40, Color::WHITE.alpha(0.0))],
+        false,
+    );
+    ui.p.stroke(card, FOLDER_R, 1.2, Color::WHITE.alpha(if c.dark { 0.19 } else { 0.80 }));
+}
+
+/// An opened folder floats above its dimmed parent grid instead of replacing it. Keeping the
+/// ordinary panel's footprint and fading the old grid turns the jump into a change of focus.
+fn folder_body(ui: &mut Ui, a: Rect, l: &StartLayout, id: &str, drag: &Option<StartDrag>) {
+    let Some(folder) = l.folder(id) else { return };
+    let c = ui.c;
+    let (ox, oy) = (a.x, a.y);
+
+    // The pinned grid is scenery while the sheet is open: paint it, but register no hit targets.
+    for (i, item) in l.items.iter().enumerate() {
+        let gr = grid_rect(i);
+        let r = rect(ox + gr.x, oy + gr.y, gr.w, gr.h);
+        if let Some(app) = item.strip_prefix("app:") {
+            tile(ui, r, app, None, false, false, false);
+        } else if let Some(fid) = item.strip_prefix("folder:") {
+            if let Some(f) = l.folder(fid) {
+                folder_tile(ui, r, f, None, false, false);
+            }
+        }
+    }
+    // The scrim covers the whole scrolling viewport, not just the content, and is more
+    // translucent at the top where the parent grid sits. It keeps the context visible as
+    // silhouettes without letting it compete with the foreground.
+    let view = ui.out.body.map(|(r, _)| r).unwrap_or(a);
+    ui.p.fill_gradient(
+        view,
+        20.0,
+        &[
+            (0.0, c.solid.alpha(if c.dark { 0.80 } else { 0.78 })),
+            (0.46, c.solid.alpha(if c.dark { 0.905 } else { 0.89 })),
+            (1.0, c.solid.alpha(if c.dark { 0.94 } else { 0.92 })),
+        ],
+        false,
+    );
+
+    let count = folder.apps.len();
+    let rel = folder_card(count);
+    let card = rect(ox + rel.x, oy + rel.y, rel.w, rel.h);
+    folder_sheet(ui, card);
+
+    let badge = rect(card.x + 24.0, card.y + 20.0, 56.0, 56.0);
+    ui.p.fill(rect(badge.x, badge.y + 3.0, badge.w, badge.h), 18.0, rgb(0x000000).alpha(if c.dark { 0.22 } else { 0.11 }));
+    let b_top = c.accent.mix(Color::WHITE, if c.dark { 0.16 } else { 0.08 });
+    let b_bottom = c.accent.mix(Color::BLACK, if c.dark { 0.12 } else { 0.05 });
+    ui.p.fill_gradient(badge, 18.0, &[(0.0, b_top), (1.0, b_bottom)], false);
+    ui.p.icon(g::FOLDER, rect(badge.cx() - 17.0, badge.cy() - 16.0, 34.0, 32.0), 30.0, c.on_accent);
+
+    let editing = ui.st.start.editing.is_some();
+    let title_x = card.x + 96.0;
+    let action_y = card.y + 33.0;
+    if editing {
+        name_header(ui, rect(title_x, card.y + 14.0, card.right() - 22.0 - title_x, 40.0));
+    } else {
+        let mut ax = card.right() - 22.0;
+        let close = rect(ax - 32.0, action_y, 32.0, 30.0);
+        ui.p.fill(close, 15.0, c.track);
+        ui.icon_button(close, g::CLOSE, tr("Close"), Act::StartFolder(None)).tip = Some(tr("Close").into());
+        ax = close.x - 8.0;
+        let uw = (ui.p.measure(tr("Ungroup"), 13.0, 600) + 22.0).max(70.0);
+        let ungroup = rect(ax - uw, action_y, uw, 30.0);
+        ui.button(ungroup, None, tr("Ungroup"), Kind::Normal, Act::StartUngroup(id.to_string()));
+        ax = ungroup.x - 6.0;
+        let rw = (ui.p.measure(tr("Rename"), 13.0, 600) + 36.0).max(72.0);
+        let rename = rect(ax - rw, action_y, rw, 30.0);
+        ui.button(rename, Some(g::EDIT), tr("Rename"), Kind::Normal, Act::StartFolderEdit(id.to_string()));
+        ui.text(&folder.name, rect(title_x, card.y + 20.0, rename.x - title_x - 10.0, 27.0), 21.0, 600, c.text);
+        let count_text = format!("{count}  ·  {}", tr("Apps"));
+        ui.text(&count_text, rect(title_x, card.y + 50.0, rename.x - title_x - 10.0, 18.0), 12.0, 500, c.dim);
+    }
+    let rule = if c.dark { Color::WHITE.alpha(0.11) } else { Color::BLACK.alpha(0.085) };
+    ui.p.fill(rect(card.x + 24.0, card.y + FOLDER_HEAD - 18.0, card.w - 48.0, 1.0), 0.0, rule);
+
+    if count == 0 {
+        let zone = rect(card.x + 24.0, card.y + FOLDER_HEAD - 2.0, card.w - 48.0, TILE - 4.0);
+        ui.p.fill(zone, 20.0, if c.dark { Color::WHITE.alpha(0.035) } else { Color::WHITE.alpha(0.30) });
+        ui.p.stroke(zone, 20.0, 1.0, if c.dark { Color::WHITE.alpha(0.10) } else { Color::WHITE.alpha(0.62) });
+        ui.empty(rect(zone.x, zone.y + 4.0, zone.w, TILE - 12.0), g::FOLDER, tr("This folder is empty"), tr("Drag apps here to add them"));
+    }
+    for (i, app) in folder.apps.iter().enumerate() {
+        let cr = folder_cell(rel, i);
+        let r = rect(ox + cr.x, oy + cr.y, cr.w, cr.h);
+        let lifted = drag.as_ref().is_some_and(|d| d.from == i);
+        tile(ui, r, app, Some(format!("start:folder:{i}")), lifted, true, true);
+    }
+
+    if let Some(d) = drag {
+        if d.to != d.from && d.to < count {
+            let cr = folder_cell(rel, d.to);
+            let r = rect(ox + cr.x, oy + cr.y, cr.w, cr.h);
+            let q = r.inset(4.0, 3.0);
+            ui.p.fill(q, 16.0, c.accent.alpha(if c.dark { 0.24 } else { 0.16 }));
+            ui.p.stroke(q, 16.0, 1.8, c.accent.alpha(0.95));
+        }
+        ghost(ui, d);
+    }
+}
+
 pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let a = ui.p.area();
@@ -273,6 +450,11 @@ pub fn body(ui: &mut Ui) {
     let editing = st.start.editing.clone();
     let drag = st.start.drag.clone();
     let header = rect(ox, oy, a.w, HEADER);
+
+    if let Some(id) = open.as_deref() {
+        folder_body(ui, a, &l, id, &drag);
+        return;
+    }
 
     // Heading: main pins or one open folder, then either its buttons or the name box.
     if editing.is_some() {
@@ -304,13 +486,13 @@ pub fn body(ui: &mut Ui) {
         if let Some(id) = open.as_deref() {
             let Some(folder) = l.folder(id) else { continue };
             let Some(app) = folder.apps.get(i) else { continue };
-            tile(ui, r, app, Some(format!("start:folder:{i}")), lifted);
+            tile(ui, r, app, Some(format!("start:folder:{i}")), lifted, true, false);
         } else if let Some(item) = l.items.get(i) {
             if let Some(id) = item.strip_prefix("app:") {
-                tile(ui, r, id, Some(format!("start:top:{i}")), lifted);
+                tile(ui, r, id, Some(format!("start:top:{i}")), lifted, true, false);
             } else if let Some(fid) = item.strip_prefix("folder:") {
                 if let Some(folder) = l.folder(fid) {
-                    folder_tile(ui, r, folder, Some(format!("start:top:{i}")), lifted);
+                    folder_tile(ui, r, folder, Some(format!("start:top:{i}")), lifted, true);
                 }
             }
         }
@@ -341,7 +523,7 @@ pub fn body(ui: &mut Ui) {
         }
         for row in listed(st).chunks(COLS) {
             for (app, r) in row.iter().zip(rest.cut_top(TILE).columns(COLS, 0.0)) {
-                tile(ui, r, &app.id, None, false);
+                tile(ui, r, &app.id, None, false, true, false);
             }
         }
     } else if count == 0 {
@@ -390,7 +572,8 @@ pub fn body(ui: &mut Ui) {
 
 fn ghost(ui: &mut Ui, d: &StartDrag) {
     let c = ui.c;
-    let w = BODY / COLS as f32 - 8.0;
+    let open = ui.st.start.folder.as_deref().is_some_and(|id| layout(ui.st).folder(id).is_some());
+    let w = tile_width(open);
     let h = TILE - 6.0;
     let q = rect(d.pointer.0 - d.grip.0, d.pointer.1 - d.grip.1, w, h);
     ui.p.fill(rect(q.x + 2.0, q.y + 6.0, q.w, q.h), 16.0, smooth_core::color::rgb(0x000000).alpha(if c.dark { 0.30 } else { 0.12 }));
@@ -527,7 +710,7 @@ mod tests {
 
     #[test]
     fn dropping_on_a_folder_never_nests_a_folder_and_open_folders_only_reorder() {
-        let (mut st, _a, b, _c) = demo_with_folder();
+        let (mut st, _a, b, c) = demo_with_folder();
         st.start.folder = None;
         let fid = st.cfg.bar.start_layout.as_ref().unwrap().folders[0].id.clone();
         let folder = StartItem::Folder(fid.clone());
@@ -535,9 +718,17 @@ mod tests {
         let at = grid_rect(1);
         assert_eq!(drop_zone(&st, &drag_folder, (at.cx(), at.cy())), (1, None, None));
 
-        st.start.folder = Some(fid);
-        let at = grid_rect(1); // the folder cell in the top grid is not part of an open folder's grid
+        st.cfg.bar.start_layout.as_mut().unwrap().move_app_to_folder(&c, &fid);
+        st.start.folder = Some(fid.clone());
         let drag_app = StartDrag { item: StartItem::App(b), from: 0, to: 0, over: None, merge: None, pointer: (0.0, 0.0), grip: (0.0, 0.0), origin: (0.0, 0.0), label: String::new() };
+        assert_eq!(drop_zone(&st, &drag_app, (at.cx(), at.cy())), (0, None, None));
+        // The open folder is its own floating grid: dropping on its second tile reorders there.
+        let count = layout(&st).folder(&fid).unwrap().apps.len();
+        assert_eq!(count, 2);
+        let card = folder_card(count);
+        let target = folder_cell(card, 1);
+        assert_eq!(drop_zone(&st, &drag_app, (target.cx(), target.cy())), (1, None, None));
+        // The old top-level cell is outside the floating card and does not collide with it.
         assert_eq!(drop_zone(&st, &drag_app, (at.cx(), at.cy())), (0, None, None));
     }
 
@@ -553,18 +744,46 @@ mod tests {
         };
         let source = grid_rect(from);
         drag.pointer = (source.x + 4.0 + drag.grip.0, source.y + 3.0 + drag.grip.1);
-        let centre = ghost_center(&drag);
+        let centre = ghost_center(&drag, false);
         assert!((centre.0 - source.cx()).abs() < 0.01 && (centre.1 - source.cy()).abs() < 0.01);
         let target = grid_rect(0);
         // Put the ghost centre on the target while the pointer itself is well to its lower right.
         let (w, h) = (source.w - 8.0, TILE - 6.0);
         drag.pointer = (target.cx() + drag.grip.0 - w / 2.0, target.cy() + drag.grip.1 - h / 2.0);
-        let centre = ghost_center(&drag);
+        let centre = ghost_center(&drag, false);
         assert!((centre.0 - target.cx()).abs() < 0.01 && (centre.1 - target.cy()).abs() < 0.01);
         // The pointer is on the rim, but the floating tile shown to the user is centred on target.
         assert!(!combines_with(target, drag.pointer));
         assert!(combines_with(target, centre));
         assert_eq!(drop_zone(&st, &drag, centre), (from, None, Some(0)));
         let _ = a;
+    }
+
+    #[test]
+    fn opened_folder_uses_the_narrower_floating_tile_for_drag_geometry() {
+        let (mut st, _a, b, c) = demo_with_folder();
+        let fid = st.cfg.bar.start_layout.as_ref().unwrap().folders[0].id.clone();
+        st.cfg.bar.start_layout.as_mut().unwrap().move_app_to_folder(&c, &fid);
+        st.start.folder = Some(fid);
+        let card = folder_card(2);
+        let source = folder_cell(card, 1);
+        let mut drag = StartDrag {
+            item: StartItem::App(c), from: 1, to: 1, over: None, merge: None,
+            pointer: (0.0, 0.0), grip: (source.w - 12.0, TILE - 6.0), origin: (0.0, 0.0),
+            label: String::new(),
+        };
+        drag.pointer = (source.x + 4.0 + drag.grip.0, source.y + 3.0 + drag.grip.1);
+        let home = ghost_center(&drag, true);
+        assert!((home.0 - source.cx()).abs() < 0.01 && (home.1 - source.cy()).abs() < 0.01);
+        let target = folder_cell(card, 0);
+        let (w, h) = (source.w - 8.0, TILE - 6.0);
+        drag.pointer = (target.cx() + drag.grip.0 - w / 2.0, target.cy() + drag.grip.1 - h / 2.0);
+        let centre = ghost_center(&drag, true);
+        assert!((centre.0 - target.cx()).abs() < 0.01 && (centre.1 - target.cy()).abs() < 0.01);
+        // Using the wider top-level tile would misplace the drop target by several pixels.
+        let wrong = ghost_center(&drag, false);
+        assert!((wrong.0 - target.cx()).abs() > 1.0);
+        assert_eq!(drop_zone(&st, &drag, centre), (0, None, None));
+        let _ = b;
     }
 }
